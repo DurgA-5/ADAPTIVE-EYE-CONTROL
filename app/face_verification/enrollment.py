@@ -225,8 +225,16 @@ class FaceEnrollmentManager:
         return profile
 
 
-def run_interactive_enrollment(user_name: str, subject_id: Optional[str] = None) -> None:
-    """Run interactive webcam enrollment workflow with visual feedback."""
+def run_interactive_enrollment(
+    user_name: str,
+    subject_id: Optional[str] = None,
+    skip_consent: bool = False,
+) -> bool:
+    """Run interactive webcam enrollment workflow with visual feedback.
+
+    Returns:
+        True if an authorized identity profile was successfully enrolled, else False.
+    """
     print("=" * 60)
     print("      ADAPTIVEEYE BIOMETRIC ENROLLMENT CONSENT")
     print("=" * 60)
@@ -234,21 +242,33 @@ def run_interactive_enrollment(user_name: str, subject_id: Optional[str] = None)
     print("ArcFace biometric template stored strictly on this machine.")
     print("You may delete your biometric data at any time via: python main.py delete-identity\n")
 
-    consent = input("Do you consent to enrollment for research evaluation? (yes/no): ").strip().lower()
-    if consent not in ("yes", "y"):
-        print("Enrollment cancelled: Consent was not provided.")
-        return
+    if skip_consent:
+        print("Consent confirmed via graphical prompt.")
+    else:
+        consent = input("Do you consent to enrollment for research evaluation? (yes/no): ").strip().lower()
+        if consent not in ("yes", "y"):
+            print("Enrollment cancelled: Consent was not provided.")
+            return False
 
     sid = subject_id or f"user_{int(time.time())}"
     manager = FaceEnrollmentManager()
-    detector = FaceDetector(FaceDetectorConfig(min_detection_confidence=0.70))
+    detector = FaceDetector(FaceDetectorConfig(min_detection_confidence=0.65, max_num_faces=3))
     cam = CameraManager(CameraConfig(width=1280, height=720, mirror=True))
+
+    # Optional adaptive lighting boost so dim rooms don't stall enrollment
+    lighting_enhancer = None
+    try:
+        from app.lighting.enhancer import AdaptiveLightingEnhancer, LightingConfig
+        lighting_enhancer = AdaptiveLightingEnhancer(LightingConfig.from_yaml(Path("config/lighting_config.yaml")))
+    except Exception:
+        lighting_enhancer = None
 
     captured: List[Tuple[np.ndarray, DetectionResult]] = []
     window_name = "AdaptiveEye - Face Enrollment"
 
     print(f"\nStarting enrollment for '{user_name}'. Please look at the camera.")
-    print("Slightly shift your head position (left, right, center) as samples are collected.\n")
+    print("Slightly shift your head position (left, right, center) as samples are collected.")
+    print("Tip: Only the authorized user should be visible in front of the camera.\n")
 
     try:
         cam.start()
@@ -257,42 +277,50 @@ def run_interactive_enrollment(user_name: str, subject_id: Optional[str] = None)
         last_sample_time = time.perf_counter()
 
         for frame in cam.stream():
-            det_result = detector.detect(frame)
-            canvas = frame.copy()
+            proc_frame = lighting_enhancer.enhance(frame).frame if lighting_enhancer is not None else frame
+            det_result = detector.detect(proc_frame)
+            canvas = proc_frame.copy()
             h, w = canvas.shape[:2]
 
-            quality_msg = "No face detected"
+            quality_msg = "No face detected — look at the camera"
             quality_ok = False
 
-            if det_result.count == 1 and det_result.primary_face:
+            if det_result.count > 1:
+                quality_msg = "Multiple faces detected — helper please step aside"
+                for f in det_result.faces:
+                    fx, fy, fw, fh = f.bbox.to_pixel(w, h)
+                    cv2.rectangle(canvas, (fx, fy), (fx + fw, fy + fh), (0, 140, 255), 2)
+            elif det_result.count == 1 and det_result.primary_face:
                 primary = det_result.primary_face
-                quality_ok, quality_msg = manager.check_frame_quality(frame, primary)
+                quality_ok, quality_msg = manager.check_frame_quality(proc_frame, primary)
 
-                # Draw bounding box
+                # Draw clean bounding box
                 px_x, px_y, px_w, px_h = primary.bbox.to_pixel(w, h)
-                box_color = (0, 255, 0) if quality_ok else (0, 165, 255)
+                box_color = (34, 197, 94) if quality_ok else (0, 165, 255)
                 cv2.rectangle(canvas, (px_x, px_y), (px_x + px_w, px_y + px_h), box_color, 2)
 
                 now = time.perf_counter()
                 # Sample rate limit: collect 1 sample every 150ms
                 if quality_ok and (now - last_sample_time >= 0.15):
-                    captured.append((frame.copy(), primary))
+                    captured.append((proc_frame.copy(), primary))
                     last_sample_time = now
+                    print(f"Captured sample [{len(captured)}/{manager.samples_required}]")
 
             # Progress overlay
             progress_pct = min(1.0, len(captured) / manager.samples_required)
-            cv2.rectangle(canvas, (0, 0), (w, 50), (20, 20, 20), -1)
+            cv2.rectangle(canvas, (0, 0), (w, 52), (13, 17, 23), -1)
 
             prog_text = (
-                f"Enrolling '{user_name}': {len(captured)}/{manager.samples_required} samples "
-                f"({progress_pct:.0%}) | {quality_msg}"
+                f"Enrolling '{user_name}': {len(captured)}/{manager.samples_required} "
+                f"({progress_pct:.0%})  |  {quality_msg}"
             )
-            text_color = (0, 255, 0) if quality_ok else (0, 200, 255)
-            cv2.putText(canvas, prog_text, (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.55, text_color, 1, cv2.LINE_AA)
+            text_color = (94, 234, 150) if quality_ok else (120, 200, 255)
+            cv2.putText(canvas, prog_text, (20, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.56, text_color, 1, cv2.LINE_AA)
 
             # Progress bar
             bar_w = int((w - 40) * progress_pct)
-            cv2.rectangle(canvas, (20, 42), (20 + bar_w, 46), (0, 255, 0), -1)
+            cv2.rectangle(canvas, (20, 42), (w - 20, 47), (48, 54, 61), -1)
+            cv2.rectangle(canvas, (20, 42), (20 + bar_w, 47), (59, 130, 246), -1)
 
             cv2.imshow(window_name, canvas)
             key = cv2.waitKey(1) & 0xFF
@@ -318,5 +346,7 @@ def run_interactive_enrollment(user_name: str, subject_id: Optional[str] = None)
         print(f"  Samples: {profile.num_samples}")
         print(f"  Mean Pairwise Similarity: {profile.mean_pairwise_similarity:.4f}")
         print(f"  Min Pairwise Similarity: {profile.min_pairwise_similarity:.4f}")
-    else:
-        print(f"\nEnrollment incomplete: only {len(captured)} samples gathered. Profile not created.")
+        return True
+
+    print(f"\nEnrollment incomplete: only {len(captured)}/{manager.samples_required} samples gathered. Profile not created.")
+    return False

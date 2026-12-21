@@ -146,6 +146,7 @@ class EyeTracker:
         self,
         bgr_image: np.ndarray,
         target_centroid: Optional[Tuple[float, float]] = None,
+        mesh_results=None,
     ) -> ExtractedEyeFeatures:
         """Extract eye contours, irises, and EAR metrics from a BGR frame.
 
@@ -154,6 +155,8 @@ class EyeTracker:
             target_centroid: Optional (x, y) normalized centroid of the authorized user's face.
                              When multiple faces are present in the scene, the mesh closest to
                              this centroid is selected, ensuring only the authorized user controls gaze.
+            mesh_results: Optional precomputed MediaPipe FaceMesh results to avoid running
+                          inference twice on the same frame.
         """
         if bgr_image is None or bgr_image.size == 0:
             return ExtractedEyeFeatures(has_eyes=False)
@@ -161,9 +164,12 @@ class EyeTracker:
         h, w = bgr_image.shape[:2]
         start_time = time.perf_counter()
 
-        rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
-        rgb_image.flags.writeable = False
-        results = self.mesh.process(rgb_image)
+        if mesh_results is not None:
+            results = mesh_results
+        else:
+            rgb_image = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
+            rgb_image.flags.writeable = False
+            results = self.mesh.process(rgb_image)
 
         latency = (time.perf_counter() - start_time) * 1000.0
 

@@ -1,12 +1,11 @@
-# AdaptiveEye - OS Cursor Control & Safety Interlock Configuration
 cursor_control:
-  enable_mouse_dispatch: true              # True = move actual Windows OS mouse cursor
-  mouse_backend: "win32"                  # "win32" (ultra-fast ctypes SetCursorPos) or "pyautogui"
-  speed_multiplier: 0.65                  # Controlled cursor speed (reduced from 1.0 to 0.65 for calm, smooth motion)
-  smoothing_factor: 0.50                  # Smooth ballistic tracking
-  acceleration_curve: "sigmoid"           # "linear", "sigmoid", or "power"
-  toggle_hotkey_vkey: 0x77                # VK_F8 (0x77 = F8 key) to toggle eye control on/off
-  emergency_corner_failsafe: true         # Moving physical mouse to top-left (0,0) disengages eye mouse
-  safety_interlock_require_verified: true # Only move cursor when authorized face is verified
-  safety_interlock_pause_on_blink: true   # Freeze cursor in place during blinks and eye closures
-  cursor_update_hz: 60.0                  # Maximum dispatch rate
+  enable_mouse_dispatch: true
+  mouse_backend: win32
+  speed_multiplier: 0.55
+  smoothing_factor: 0.5
+  acceleration_curve: sigmoid
+  toggle_hotkey_vkey: 119
+  emergency_corner_failsafe: true
+  safety_interlock_require_verified: true
+  safety_interlock_pause_on_blink: true
+  cursor_update_hz: 60.0

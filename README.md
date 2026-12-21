@@ -40,11 +40,18 @@ AdaptiveEye/
 │   ├── stabilization/         # Speed-adaptive EMA and confidence Kalman filters
 │   ├── cursor_control/        # Win32 OS mouse dispatch & ballistic acceleration
 │   ├── blink_detection/       # Temporal blink FSM for single/double clicking
-│   └── scrolling/             # Head-tilt continuous scrolling & edge engine
+│   ├── scrolling/             # Head-tilt continuous scrolling & edge engine
+│   ├── lighting/              # Module 14: Adaptive CLAHE, gamma & glare suppression
+│   ├── recovery/              # Module 15: Camera watchdog, occlusion & spike recovery
+│   ├── telemetry/             # Module 16: Real-time profiler, CSV/JSON/MD/PNG benchmarks
+│   ├── gui/                   # Module 17: Minimal Settings Control Center & Developer Dashboard
+│   └── launcher/              # Windows App Shell: Setup Wizard, Startup Gate, PIN & Auto-Start
 ├── config/                    # YAML configuration files for all subsystems
 ├── data/                      # Enrolled biometric identity templates & datasets
+├── experiments/               # Biometric & performance benchmark reports/charts
 ├── models/weights/            # ArcFace ONNX model weights (w600k_r50.onnx)
-└── tests/                     # Automated pytest test suite (120 unit tests)
+├── scripts/                   # Windows .exe build helper (PyInstaller)
+└── tests/                     # Automated pytest test suite (163 unit tests)
 ```
 
 ---
@@ -70,8 +77,32 @@ pip install -r requirements.txt
 
 ### Running the System
 ```powershell
-# Launch full live real-time OS cursor control with blinking and head-tilt scrolling:
+# Launch the smart Windows Desktop App (Setup Wizard -> Verification Gate -> Eye Control):
+.\.venv\Scripts\python.exe main.py app
+
+# Launch the clean Settings & Control Center:
+.\.venv\Scripts\python.exe main.py gui
+
+# Launch the Developer Analytics & Results Dashboard:
+.\.venv\Scripts\python.exe main.py dev-ui
+
+# Run the helper-assisted First-Time Setup Wizard:
+.\.venv\Scripts\python.exe main.py setup
+
+# Run the strict Startup Biometric Verification Gate:
+.\.venv\Scripts\python.exe main.py gate
+
+# Emergency reset if a Helper/Developer PIN is forgotten:
+.\.venv\Scripts\python.exe main.py reset-pin
+
+# Launch full live real-time OS cursor control directly:
 .\.venv\Scripts\python.exe main.py control-mouse
+
+# Preview adaptive lighting & contrast compensation (Module 14):
+.\.venv\Scripts\python.exe main.py lighting
+
+# Generate performance benchmark reports & PNG chart (Module 16):
+.\.venv\Scripts\python.exe main.py benchmark --frames 60
 
 # Enroll authorized face identity:
 .\.venv\Scripts\python.exe main.py enroll --name "DurgaPrasad"
@@ -88,8 +119,10 @@ pip install -r requirements.txt
 |---|---|
 | **`[SPACE]`** or **`[C]`** | Lock center gaze calibration & center mouse |
 | **`[M]`** | Toggle between Compound mode and Pure Iris mode |
+| **`[L]`** | Toggle Adaptive Lighting & Contrast ON / OFF |
+| **`[V]`** | Toggle Developer Debug Face Markings ON / OFF (hidden by default) |
 | **`[F8]`** | Pause / Resume eye mouse control |
-| **`[+]` / `[-]`** | Increase / Decrease reach sensitivity |
+| **`[+]` / `[-]`** | Increase / Decrease cursor speed & reach sensitivity |
 | **`[S]`** | Toggle scrolling ON / OFF |
 | **`[Q]`** or **`[ESC]`** | Exit application cleanly |
 

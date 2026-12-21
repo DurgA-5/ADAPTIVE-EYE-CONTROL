@@ -1,0 +1,64 @@
+{
+  "generated_at": "2026-12-21 15:35:26",
+  "total_frames": 1534,
+  "dropped_frames": 0,
+  "drop_rate_pct": 0.0,
+  "duration_s": 109.753,
+  "avg_fps": 16.85,
+  "target_fps": 30.0,
+  "frame_budget_ms": 33.33,
+  "budget_compliance_pct": 32.14,
+  "current_memory_mb": 931.11,
+  "peak_memory_mb": 931.25,
+  "total_frame_stats": {
+    "stage": "TOTAL_FRAME",
+    "count": 1534,
+    "mean_ms": 59.335,
+    "median_ms": 36.554,
+    "p95_ms": 341.676,
+    "p99_ms": 445.73,
+    "min_ms": 16.475,
+    "max_ms": 487.211,
+    "share_pct": 100.0
+  },
+  "stages": [
+    {
+      "stage": "lighting",
+      "count": 1534,
+      "mean_ms": 15.978,
+      "median_ms": 14.545,
+      "p95_ms": 23.529,
+      "p99_ms": 34.817,
+      "min_ms": 9.588,
+      "max_ms": 82.527,
+      "share_pct": 26.9
+    },
+    {
+      "stage": "eye_track",
+      "count": 1534,
+      "mean_ms": 17.316,
+      "median_ms": 18.64,
+      "p95_ms": 23.629,
+      "p99_ms": 30.908,
+      "min_ms": 5.696,
+      "max_ms": 83.417,
+      "share_pct": 29.2
+    },
+    {
+      "stage": "gaze",
+      "count": 1534,
+      "mean_ms": 0.738,
+      "median_ms": 0.918,
+      "p95_ms": 1.928,
+      "p99_ms": 2.528,
+      "min_ms": 0.015,
+      "max_ms": 6.751,
+      "share_pct": 1.2
+    }
+  ],
+  "metadata": {
+    "platform": "Windows-10-10.0.26300-SP0",
+    "python_version": "3.10.0",
+    "processor": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD"
+  }
+}

@@ -1,0 +1,24 @@
+lighting:
+  enable_enhancement: true
+  enable_clahe: true
+  enable_gamma_correction: true
+  enable_glare_suppression: true
+  enable_temporal_smoothing: true
+  target_brightness: 118.0
+  very_dark_threshold: 45.0
+  low_light_threshold: 82.0
+  high_light_threshold: 175.0
+  gamma_min: 0.55
+  gamma_max: 1.65
+  gamma_smoothing_alpha: 0.25
+  clahe_clip_limit: 2.0
+  clahe_max_clip_limit: 3.5
+  clahe_tile_grid_size: 8
+  glare_threshold: 240
+  glare_suppress_strength: 0.45
+  glare_ratio_alert: 0.03
+  backlight_std_threshold: 65.0
+  dark_ratio_backlight: 0.25
+  bright_ratio_backlight: 0.2
+  eye_roi_boost: true
+  analysis_max_width: 320

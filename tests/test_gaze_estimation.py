@@ -242,32 +242,40 @@ def test_draw_gaze_overlay_rendering():
 
 
 def test_horizontal_gaze_direction():
-    """Verify looking left moves gaze to screen left and looking right moves gaze to screen right."""
-    estimator = GazeEstimator(GazeConfig(invert_x=True))
+    """Verify iris and head pose move in the SAME direction in mirrored selfie mode."""
+    estimator = GazeEstimator(GazeConfig(invert_x=False))
     frame = np.zeros((720, 1280, 3), dtype=np.uint8)
 
-    # In mirrored image, looking left shifts iris relative coordinate > neutral center
+    # In mirrored webcam view, looking LEFT shifts iris left (< 0.50) and nose left (< 0.50)
     left_features = ExtractedEyeFeatures(
-        has_eyes=True,
-        right_eye=_create_mock_single_eye(iris_rel_x=0.55),
-        left_eye=_create_mock_single_eye(iris_rel_x=0.55),
-        average_ear=0.30,
-        both_eyes_closed=False,
-    )
-    res_left = estimator.estimate(frame, left_features)
-    assert res_left.normalized_x < 0.50
-    assert res_left.screen_x < estimator.config.screen_width // 2
-
-    estimator.reset_smoothing()
-
-    # In mirrored image, looking right shifts iris relative coordinate < neutral center
-    right_features = ExtractedEyeFeatures(
         has_eyes=True,
         right_eye=_create_mock_single_eye(iris_rel_x=0.45),
         left_eye=_create_mock_single_eye(iris_rel_x=0.45),
         average_ear=0.30,
         both_eyes_closed=False,
     )
-    res_right = estimator.estimate(frame, right_features)
+    neutral_lms = _create_mock_landmarks(478)
+    estimator.estimate(frame, left_features, neutral_lms)
+    estimator.reset_smoothing()
+
+    left_lms = _create_mock_landmarks(478)
+    left_lms[4] = Point2D(0.47, 0.50)
+    res_left = estimator.estimate(frame, left_features, left_lms)
+    assert res_left.normalized_x < 0.50
+    assert res_left.screen_x < estimator.config.screen_width // 2
+
+    estimator.reset_smoothing()
+
+    # In mirrored webcam view, looking RIGHT shifts iris right (> 0.50) and nose right (> 0.50)
+    right_features = ExtractedEyeFeatures(
+        has_eyes=True,
+        right_eye=_create_mock_single_eye(iris_rel_x=0.55),
+        left_eye=_create_mock_single_eye(iris_rel_x=0.55),
+        average_ear=0.30,
+        both_eyes_closed=False,
+    )
+    right_lms = _create_mock_landmarks(478)
+    right_lms[4] = Point2D(0.53, 0.50)
+    res_right = estimator.estimate(frame, right_features, right_lms)
     assert res_right.normalized_x > 0.50
     assert res_right.screen_x > estimator.config.screen_width // 2

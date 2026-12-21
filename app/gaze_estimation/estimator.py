@@ -33,7 +33,7 @@ class GazeConfig:
     center_bias_y: float = 0.50
     screen_width: int = 1920
     screen_height: int = 1080
-    invert_x: bool = True
+    invert_x: bool = False
 
     @classmethod
     def from_yaml(cls, yaml_path: Path) -> "GazeConfig":
@@ -50,7 +50,7 @@ class GazeConfig:
             sensitivity_y=float(g_data.get("sensitivity_y", 3.2)),
             center_bias_x=float(g_data.get("center_bias_x", 0.50)),
             center_bias_y=float(g_data.get("center_bias_y", 0.50)),
-            invert_x=bool(g_data.get("invert_x", True)),
+            invert_x=bool(g_data.get("invert_x", False)),
         )
 
 
@@ -73,7 +73,7 @@ class AdaptiveIrisRangeTracker:
         gain_y: float = 1.15,
         neutral_x: float = 0.50,
         neutral_y: float = 0.50,
-        invert_x: bool = True,
+        invert_x: bool = False,
     ) -> None:
         self.bounds = bounds or IrisRangeBounds()
         self.gain_x: float = gain_x
@@ -285,8 +285,9 @@ class GazeEstimator:
                 rel_yaw = head_angles.yaw - self._neutral_yaw
                 rel_pitch = head_angles.pitch - self._neutral_pitch
                 # Normalized head motion (+/- 15 degrees nominal span)
-                # When invert_x is True: Negate yaw so turning head left shifts cursor left (-X)
-                yaw_dir = -1.0 if self.config.invert_x else 1.0
+                # In mirrored webcam space, solvePnP yaw is negative when nose moves right (+X).
+                # Negating yaw aligns head pose with iris displacement when invert_x=False.
+                yaw_dir = 1.0 if self.config.invert_x else -1.0
                 head_delta_x = yaw_dir * (rel_yaw / 15.0)
                 head_delta_y = (rel_pitch / 15.0)
 

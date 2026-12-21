@@ -1,0 +1,9 @@
+telemetry:
+  enable_profiling: true
+  window_size: 120
+  target_fps: 30.0
+  frame_budget_ms: 33.33
+  sample_memory_every_n_frames: 15
+  auto_export_on_exit: true
+  output_dir: experiments
+  generate_charts: true

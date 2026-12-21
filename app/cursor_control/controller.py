@@ -26,8 +26,14 @@ from app.face_verification.verifier import AuthState, FaceVerifier
 from app.gaze_estimation.estimator import GazeConfig, GazeEstimator
 from app.adaptive_calibration.drift_compensator import AdaptiveCalibrator, AdaptiveConfig
 from app.blink_detection.detector import BlinkClickDetector, BlinkDetectorConfig, ClickEvent, ClickType
+from app.launcher.app_config import AppConfig
+from app.lighting.enhancer import AdaptiveLightingEnhancer, LightingConfig
+from app.recovery.manager import CameraWatchdog, RecoveryConfig, RecoveryManager, SystemHealthState
+from app.scrolling.gesture_scroller import FacialGestureScroller, GestureScrollConfig
 from app.scrolling.scroller import DwellClicker, EyeScroller, ScrollingConfig, draw_scrolling_overlay
+from app.scrolling.widget import FloatingScrollWidget
 from app.stabilization.stabilizer import AdaptiveCursorStabilizer, StabilizerConfig
+from app.telemetry.profiler import PerformanceProfiler, TelemetryConfig
 
 logger = get_logger("CursorController")
 
@@ -328,6 +334,11 @@ def run_os_cursor_control_live() -> None:
 
     # Load Subsystems
     cam = CameraManager(CameraConfig(width=1280, height=720, mirror=True))
+    lighting_enhancer = AdaptiveLightingEnhancer(LightingConfig.from_yaml(Path("config/lighting_config.yaml")))
+    recovery_config = RecoveryConfig.from_yaml(Path("config/recovery_config.yaml"))
+    camera_watchdog = CameraWatchdog(recovery_config)
+    recovery_manager = RecoveryManager(recovery_config)
+    profiler = PerformanceProfiler(TelemetryConfig.from_yaml(Path("config/telemetry_config.yaml")))
     face_detector = FaceDetector(FaceDetectorConfig(max_num_faces=4, min_detection_confidence=0.55, allow_multiple_faces=True))
     face_verifier = FaceVerifier()
     eye_tracker = EyeTracker(EyeTrackingConfig(refine_landmarks=True, max_num_faces=4))
@@ -342,8 +353,17 @@ def run_os_cursor_control_live() -> None:
     mouse_controller.config.corner_failsafe_frames = 15  # Require ~0.5s dwell in corner during live session
     blink_detector = BlinkClickDetector(BlinkDetectorConfig.from_yaml(Path("config/blink_detection_config.yaml")))
     scroll_config = ScrollingConfig.from_yaml(Path("config/scrolling_config.yaml"))
+    gesture_scroller = FacialGestureScroller(GestureScrollConfig.from_yaml(Path("config/scrolling_config.yaml")))
     eye_scroller = EyeScroller(scroll_config)
     dwell_clicker = DwellClicker(scroll_config)
+    scroll_widget = FloatingScrollWidget(
+        screen_w=screen_w,
+        screen_h=screen_h,
+        activation_delay_ms=250.0,
+        scroll_interval_ms=scroll_config.scroll_interval_ms,
+        wheel_delta=max(120, scroll_config.base_wheel_delta),
+    )
+    scroll_widget.set_enabled(False)
 
     window_name = "AdaptiveEye - Live OS Cursor Control"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
@@ -358,19 +378,25 @@ def run_os_cursor_control_live() -> None:
     print("  [F8] - Toggle Eye Mouse On / Off (Pause & Resume)")
     print("  [+] / [-] - Increase / Decrease gaze reach sensitivity")
     print("  [S] - Toggle Scrolling On / Off")
+    print("  [L] - Toggle Adaptive Lighting & Contrast On / Off")
+    print("  [V] - Toggle Developer Debug Markings On / Off (Hidden by default)")
     print("  [Q] or [ESC] - Exit application\n")
     print("Active Gestures & Features:")
     print("  * MULTI-PERSON TOLERANCE: Multiple faces allowed; only authorized person controls cursor")
     print("  * SINGLE CLICK: One deliberate blink (~150-550ms) -> Left Click")
     print("  * DOUBLE CLICK: Two rapid intentional blinks (<380ms) -> Double Click")
-    print("  * HEAD-TILT SCROLL: Tilt head UP to scroll UP, tilt head DOWN to scroll DOWN")
-    print("  * EDGE SCROLL: Look towards top or bottom border to scroll")
+    print("  * SCROLL UP: Raise eyebrows UP -> Continuous Scroll UP")
+    print("  * SCROLL DOWN: Lower eyebrows DOWN (slight frown) -> Continuous Scroll DOWN")
     print("Safety Feature: Hold physical mouse in top-left corner (0,0) to disengage.")
     print("=================================================================\n")
 
+    app_cfg = AppConfig.from_yaml()
+    show_debug_overlay = app_cfg.show_debug_overlay
+    enforce_strict_auth = app_cfg.require_verification_gate and face_verifier.is_enrolled
+
     frame_count = 0
-    is_authorized = True  # Defaults to True; verified periodically
-    auth_label = "Authorized User"
+    is_authorized = not enforce_strict_auth
+    auth_label = "Verifying..." if enforce_strict_auth else "Authorized User"
     auth_centroid: Optional[Tuple[float, float]] = None
     auth_box: Optional[Tuple[int, int, int, int]] = None
     bystander_boxes: List[Tuple[int, int, int, int]] = []
@@ -385,14 +411,29 @@ def run_os_cursor_control_live() -> None:
 
     try:
         cam.start()
-        for frame in cam.stream():
+        while True:
+            ok, frame, did_reconnect = camera_watchdog.read_frame_safe(cam)
+            if did_reconnect:
+                recovery_manager.record_camera_reconnect()
+            if not ok or frame is None:
+                profiler.record_drop()
+                if camera_watchdog.state == SystemHealthState.FAILED:
+                    logger.error("Camera stream unrecoverable; ending control session safely.")
+                    break
+                continue
+            profiler.start_frame()
             h, w = frame.shape[:2]
             frame_count += 1
 
-            # 1. Multi-Face Detection & ArcFace Biometrics (Every 6 frames)
+            # 0. Adaptive Lighting & Contrast Compensation (Module 14)
+            with profiler.stage("lighting"):
+                light_res = lighting_enhancer.enhance(frame)
+            proc_frame = light_res.frame
+
+            # 1. Multi-Face Detection & ArcFace Biometrics (Every 12 frames after initial verification for smooth FPS)
             # Multiple faces are permitted in the frame; system locks strictly onto the authorized user!
-            if frame_count % 6 == 0:
-                det_res = face_detector.detect(frame)
+            if (not is_authorized and frame_count % 4 == 0) or (is_authorized and frame_count % 12 == 0):
+                det_res = face_detector.detect(proc_frame)
                 current_bystanders: List[Tuple[int, int, int, int]] = []
 
                 if det_res.count > 0:
@@ -403,7 +444,7 @@ def run_os_cursor_control_live() -> None:
                     if face_verifier.is_enrolled and face_verifier._template is not None:
                         for face in det_res.faces:
                             try:
-                                aligned = face_verifier.extractor.align_face(frame, face.bbox, face.landmarks)
+                                aligned = face_verifier.extractor.align_face(proc_frame, face.bbox, face.landmarks)
                                 emb = face_verifier.extractor.extract_embedding(aligned)
                                 sim = float(face_verifier.extractor.compute_similarity(emb, face_verifier._template))
                                 if sim > best_sim:
@@ -416,7 +457,7 @@ def run_os_cursor_control_live() -> None:
                     target_candidate = best_face if (best_face is not None and best_sim >= face_verifier.low_threshold) else det_res.primary_face
 
                     if target_candidate is not None:
-                        ver_res = face_verifier.verify(frame, target_candidate)
+                        ver_res = face_verifier.verify(proc_frame, target_candidate)
                         if ver_res.is_authorized:
                             unauth_counter = 0
                             is_authorized = True
@@ -460,33 +501,35 @@ def run_os_cursor_control_live() -> None:
                         bystander_boxes = []
                         auth_box = None
 
-            # 2. Eye & Iris Feature Tracking (Targeted at Authorized Person)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            rgb.flags.writeable = False
-            mesh_res = eye_tracker.mesh.process(rgb)
+            # 2. Eye & Iris Feature Tracking (Single FaceMesh pass reused for head pose & gestures — 2x faster!)
+            with profiler.stage("eye_track"):
+                rgb = cv2.cvtColor(proc_frame, cv2.COLOR_BGR2RGB)
+                rgb.flags.writeable = False
+                mesh_res = eye_tracker.mesh.process(rgb)
 
-            all_lms = None
-            if mesh_res.multi_face_landmarks:
-                if auth_centroid is not None and len(mesh_res.multi_face_landmarks) > 1:
-                    best_idx = 0
-                    min_dist = float("inf")
-                    for idx, f_lms in enumerate(mesh_res.multi_face_landmarks):
-                        nose = f_lms.landmark[4]
-                        dist = float(np.hypot(nose.x - auth_centroid[0], nose.y - auth_centroid[1]))
-                        if dist < min_dist:
-                            min_dist = dist
-                            best_idx = idx
-                    target_mesh = mesh_res.multi_face_landmarks[best_idx]
-                else:
-                    target_mesh = mesh_res.multi_face_landmarks[0]
+                all_lms = None
+                if mesh_res.multi_face_landmarks:
+                    if auth_centroid is not None and len(mesh_res.multi_face_landmarks) > 1:
+                        best_idx = 0
+                        min_dist = float("inf")
+                        for idx, f_lms in enumerate(mesh_res.multi_face_landmarks):
+                            nose = f_lms.landmark[4]
+                            dist = float(np.hypot(nose.x - auth_centroid[0], nose.y - auth_centroid[1]))
+                            if dist < min_dist:
+                                min_dist = dist
+                                best_idx = idx
+                        target_mesh = mesh_res.multi_face_landmarks[best_idx]
+                    else:
+                        target_mesh = mesh_res.multi_face_landmarks[0]
 
-                all_lms = [
-                    Point2D(x=float(lm.x), y=float(lm.y))
-                    for lm in target_mesh.landmark
-                ]
+                    all_lms = [
+                        Point2D(x=float(lm.x), y=float(lm.y))
+                        for lm in target_mesh.landmark
+                    ]
 
-            eye_feats = eye_tracker.process(frame, target_centroid=auth_centroid)
-            raw_gaze = gaze_estimator.estimate(frame, eye_feats, all_lms)
+                eye_feats = eye_tracker.process(proc_frame, target_centroid=auth_centroid, mesh_results=mesh_res)
+            with profiler.stage("gaze"):
+                raw_gaze = gaze_estimator.estimate(proc_frame, eye_feats, all_lms)
 
             # 2.5s Center Calibration Countdown & Sampling
             if not is_center_calibrated:
@@ -510,6 +553,8 @@ def run_os_cursor_control_live() -> None:
 
                     if raw_gaze.head_angles and eye_feats.has_eyes:
                         calibrator.set_baseline(raw_gaze.head_angles, eye_feats, w, h)
+                    if all_lms:
+                        gesture_scroller.calibrate_baseline(all_lms, w, h)
                     gaze_estimator.set_neutral_posture(med_yaw, med_pitch, med_ix, med_iy)
                     mouse_controller._curr_x = float(screen_w // 2)
                     mouse_controller._curr_y = float(screen_h // 2)
@@ -524,27 +569,54 @@ def run_os_cursor_control_live() -> None:
                     print(f"\n[AdaptiveEye Auto-Center] Done! Neutral resting gaze locked to ({med_ix:.3f}, {med_iy:.3f})")
                     print("Cursor is now actively following your eye movements! Press [C] or [SPACE] anytime to re-center.\n")
 
-            # 3. Adaptive Posture Drift Compensation & Stabilization
-            if raw_gaze.is_valid and is_center_calibrated:
-                adapted_x, adapted_y, _ = calibrator.compensate(
-                    raw_gaze.screen_x,
-                    raw_gaze.screen_y,
-                    raw_gaze.head_angles,
-                    eye_feats,
-                    w,
-                    h,
-                    screen_w,
-                    screen_h,
-                )
-                cursor_state = stabilizer.stabilize(
-                    adapted_x,
-                    adapted_y,
-                    confidence=raw_gaze.confidence,
-                    is_valid=True,
+            # 3. Adaptive Posture Drift Compensation, Recovery Guard & Stabilization
+            recovery_decision = None
+            if is_center_calibrated:
+                cand_x = last_valid_x
+                cand_y = last_valid_y
+                if raw_gaze.is_valid:
+                    cand_x, cand_y, _ = calibrator.compensate(
+                        raw_gaze.screen_x,
+                        raw_gaze.screen_y,
+                        raw_gaze.head_angles,
+                        eye_feats,
+                        w,
+                        h,
+                        screen_w,
+                        screen_h,
+                    )
+
+                recovery_decision = recovery_manager.evaluate_frame(
+                    gaze_x=cand_x,
+                    gaze_y=cand_y,
+                    is_gaze_valid=raw_gaze.is_valid,
+                    has_eyes=eye_feats.has_eyes,
+                    landmarks=all_lms,
                     monitor_w=screen_w,
                     monitor_h=screen_h,
                 )
-            elif not is_center_calibrated:
+                if recovery_decision.should_reset_stabilizer:
+                    stabilizer.reset()
+
+                if recovery_decision.is_safe_to_move:
+                    cursor_state = stabilizer.stabilize(
+                        recovery_decision.safe_x,
+                        recovery_decision.safe_y,
+                        confidence=raw_gaze.confidence,
+                        is_valid=True,
+                        monitor_w=screen_w,
+                        monitor_h=screen_h,
+                    )
+                else:
+                    cursor_state = stabilizer.stabilize(
+                        recovery_decision.safe_x,
+                        recovery_decision.safe_y,
+                        confidence=0.0,
+                        is_valid=False,
+                        monitor_w=screen_w,
+                        monitor_h=screen_h,
+                    )
+            else:
                 # During calibration countdown, hold cursor rock-solid at center
                 cursor_state = stabilizer.stabilize(
                     screen_w // 2,
@@ -553,10 +625,6 @@ def run_os_cursor_control_live() -> None:
                     is_valid=True,
                     monitor_w=screen_w,
                     monitor_h=screen_h,
-                )
-            else:
-                cursor_state = stabilizer.stabilize(
-                    0, 0, confidence=0.0, is_valid=False, monitor_w=screen_w, monitor_h=screen_h
                 )
 
             # 4. OS Mouse Dispatch with Zero-Trust Safety Interlocks
@@ -577,9 +645,25 @@ def run_os_cursor_control_live() -> None:
             dwell_state = None
             scroll_state = None
 
-            # Always process blinks while eye mouse is engaged and user is authorized,
-            # so eye closures are reliably tracked across frames even when cursor is interlocked/frozen!
-            if mouse_state.is_engaged and is_authorized:
+            # Facial Gesture Continuous Scrolling: Eyebrows UP = Scroll UP | Mouth Open = Scroll DOWN
+            gesture_scroll_metrics = gesture_scroller.process(
+                landmarks=all_lms,
+                img_w=w,
+                img_h=h,
+                is_active=(mouse_state.is_engaged and is_authorized and not mouse_state.is_interlocked and is_center_calibrated),
+            )
+
+            # Optional Floating ▲/▼ Scroll Widget (disabled by default)
+            if scroll_widget.logic.enabled:
+                scroll_widget.update_cursor(
+                    cursor_x=mouse_state.current_x,
+                    cursor_y=mouse_state.current_y,
+                    is_active=(mouse_state.is_engaged and is_authorized and not mouse_state.is_interlocked),
+                )
+
+            # Process blinks while eye mouse is engaged, authorized, and NOT actively facial-scrolling
+            # (prevents cheek/jaw motion while opening mouth from triggering accidental clicks!)
+            if mouse_state.is_engaged and is_authorized and not gesture_scroll_metrics.is_scrolling:
                 click_evt, blink_state = blink_detector.process(
                     eye_feats,
                     cursor_x=last_valid_x,
@@ -604,97 +688,118 @@ def run_os_cursor_control_live() -> None:
                         neutral_pitch=neut_pitch,
                     )
 
-            # 6. Render Compact Video HUD and Overlays
-            annotated = eye_tracker.draw_eye_annotations(frame, eye_feats)
+            # 6. Render Video HUD (Clean Frontend by Default; Full Debug Overlay via [V])
+            profiler.end_frame()
+            if show_debug_overlay:
+                annotated = eye_tracker.draw_eye_annotations(proc_frame, eye_feats)
+                annotated = lighting_enhancer.draw_lighting_hud(annotated, light_res, position=(12, 74))
+                if recovery_decision is not None:
+                    annotated = recovery_manager.draw_recovery_hud(annotated, recovery_decision, position=(12, 102))
+                annotated = profiler.draw_telemetry_hud(annotated, position=(12, 130))
 
-            # Render yellow gaze vector arrows, 3D head pose axes & mini screen target
-            if raw_gaze.is_valid:
-                annotated = gaze_estimator.draw_gaze_overlay(
-                    annotated,
-                    raw_gaze,
-                    eye_feats,
-                    all_lms,
-                    draw_banner=False,
-                )
+                # Render yellow gaze vector arrows, 3D head pose axes & mini screen target
+                if raw_gaze.is_valid:
+                    annotated = gaze_estimator.draw_gaze_overlay(
+                        annotated,
+                        raw_gaze,
+                        eye_feats,
+                        all_lms,
+                        draw_banner=False,
+                    )
 
-            # Render bystander indicators & authorized user tag
-            for (bx, by, bw, bh) in bystander_boxes:
-                cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (60, 160, 220), 1)
-                cv2.putText(
-                    annotated,
-                    "Bystander (Ignored)",
-                    (bx, max(15, by - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.38,
-                    (60, 160, 220),
-                    1,
-                    cv2.LINE_AA,
-                )
-            if auth_box and is_authorized:
-                (ax, ay, aw, ah) = auth_box
-                cv2.rectangle(annotated, (ax, ay), (ax + aw, ay + ah), (0, 255, 120), 2)
-                cv2.putText(
-                    annotated,
-                    f"Authorized: {auth_label}",
-                    (ax, max(15, ay - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.42,
-                    (0, 255, 120),
-                    1,
-                )
+                # Render bystander indicators & authorized user tag
+                for (bx, by, bw, bh) in bystander_boxes:
+                    cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (60, 160, 220), 1)
+                    cv2.putText(
+                        annotated,
+                        "Bystander (Ignored)",
+                        (bx, max(15, by - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.38,
+                        (60, 160, 220),
+                        1,
+                        cv2.LINE_AA,
+                    )
+                if auth_box and is_authorized:
+                    (ax, ay, aw, ah) = auth_box
+                    cv2.rectangle(annotated, (ax, ay), (ax + aw, ay + ah), (0, 255, 120), 2)
+                    cv2.putText(
+                        annotated,
+                        f"Authorized: {auth_label}",
+                        (ax, max(15, ay - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        (0, 255, 120),
+                        1,
+                    )
 
-            if scroll_state:
-                annotated = draw_scrolling_overlay(annotated, scroll_state, dwell_state)
+                if scroll_state:
+                    annotated = draw_scrolling_overlay(annotated, scroll_state, dwell_state)
 
-            # Status Banner
-            status_bg = (20, 20, 24)
-            cv2.rectangle(annotated, (0, 0), (w, 54), status_bg, -1)
+                # Status Banner
+                status_bg = (20, 20, 24)
+                cv2.rectangle(annotated, (0, 0), (w, 54), status_bg, -1)
 
-            if mouse_state.is_engaged and not mouse_state.is_interlocked:
-                status_color = (0, 255, 120)
-                blink_info = f" | EAR: L:{blink_state.left_ear:.2f}, R:{blink_state.right_ear:.2f}" if blink_state else ""
-                status_txt = f"EYE MOUSE: ACTIVE | Cursor: ({mouse_state.current_x}, {mouse_state.current_y}){blink_info}"
-            elif mouse_state.is_interlocked and "BLINK" in mouse_state.interlock_reason:
-                status_color = (0, 240, 255)
-                blink_info = f" | {blink_state.status_message} (L:{blink_state.left_ear:.2f}, R:{blink_state.right_ear:.2f})" if blink_state else ""
-                status_txt = f"BLINK DETECTED{blink_info}"
-            elif not mouse_state.is_engaged:
-                status_color = (0, 220, 255)
-                status_txt = "EYE MOUSE: PAUSED (Press F8 to Resume)"
+                if mouse_state.is_engaged and not mouse_state.is_interlocked:
+                    status_color = (0, 255, 120)
+                    blink_info = f" | EAR: L:{blink_state.left_ear:.2f}, R:{blink_state.right_ear:.2f}" if blink_state else ""
+                    status_txt = f"EYE MOUSE: ACTIVE | Cursor: ({mouse_state.current_x}, {mouse_state.current_y}){blink_info}"
+                elif mouse_state.is_interlocked and "BLINK" in mouse_state.interlock_reason:
+                    status_color = (0, 240, 255)
+                    blink_info = f" | {blink_state.status_message} (L:{blink_state.left_ear:.2f}, R:{blink_state.right_ear:.2f})" if blink_state else ""
+                    status_txt = f"BLINK DETECTED{blink_info}"
+                elif not mouse_state.is_engaged:
+                    status_color = (0, 220, 255)
+                    status_txt = "EYE MOUSE: PAUSED (Press F8 to Resume)"
+                else:
+                    status_color = (0, 0, 255)
+                    status_txt = f"INTERLOCK: {mouse_state.interlock_reason}"
+
+                auth_col = (0, 255, 120) if is_authorized else (0, 0, 255)
+                cv2.putText(annotated, status_txt, (15, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, status_color, 2, cv2.LINE_AA)
+                approach_tag = "PURE IRIS" if gaze_estimator.config.estimation_approach == "pure_iris" else "COMPOUND"
+                cv2.putText(annotated, f"Mode: {approach_tag} | Gain: {gaze_estimator.range_tracker.gain:.2f}x | [SPACE/C] Center | [V] Clean View | [F8] Toggle | [Q] Exit", (15, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, auth_col, 1, cv2.LINE_AA)
+
+                # Click Event Visual Feedback Overlay (debug view)
+                if click_flash_counter > 0:
+                    click_flash_counter -= 1
+                    badge_bg = (0, 180, 50) if "LEFT" in last_click_name else ((0, 100, 230) if "RIGHT" in last_click_name else (230, 140, 0))
+                    cv2.rectangle(annotated, (w // 2 - 150, 62), (w // 2 + 150, 102), badge_bg, -1)
+                    cv2.rectangle(annotated, (w // 2 - 150, 62), (w // 2 + 150, 102), (255, 255, 255), 2)
+                    cv2.putText(
+                        annotated,
+                        f">> {last_click_name} <<",
+                        (w // 2 - 130, 90),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.68,
+                        (255, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
             else:
-                status_color = (0, 0, 255)
-                status_txt = f"INTERLOCK: {mouse_state.interlock_reason}"
+                # Clean User Frontend: no face mesh, no arrows, no boxes, no debug badges
+                annotated = proc_frame.copy()
+                if click_flash_counter > 0:
+                    click_flash_counter -= 1
+                if not is_authorized:
+                    pill_txt, pill_col = "LOCKED - VERIFYING", (68, 68, 239)
+                elif not mouse_state.is_engaged:
+                    pill_txt, pill_col = "PAUSED", (11, 158, 245)
+                elif gesture_scroll_metrics.is_scrolling:
+                    pill_txt, pill_col = gesture_scroll_metrics.status_message.upper(), (246, 130, 59)
+                else:
+                    pill_txt, pill_col = "ACTIVE", (94, 197, 34)
+                cv2.rectangle(annotated, (16, h - 44), (16 + max(130, len(pill_txt) * 11 + 28), h - 14), (13, 17, 23), -1)
+                cv2.circle(annotated, (30, h - 29), 5, pill_col, -1)
+                cv2.putText(annotated, pill_txt, (44, h - 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 237, 243), 1, cv2.LINE_AA)
 
-            auth_col = (0, 255, 120) if is_authorized else (0, 0, 255)
-            cv2.putText(annotated, status_txt, (15, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, status_color, 2, cv2.LINE_AA)
-            approach_tag = "PURE IRIS" if gaze_estimator.config.estimation_approach == "pure_iris" else "COMPOUND"
-            cv2.putText(annotated, f"Mode: {approach_tag} | Gain: {gaze_estimator.range_tracker.gain:.2f}x | [SPACE/C] Center | [M] Mode | [F8] Toggle | [Q] Exit", (15, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.40, auth_col, 1, cv2.LINE_AA)
-
-            # Startup Center Calibration Visual Target
+            # Startup Center Calibration Visual Target (shown in both views so user centers properly)
             if not is_center_calibrated:
                 secs_left = max(1, (calib_countdown_frames - frame_count + 29) // 30)
-                box_w, box_h = 440, 52
-                cv2.rectangle(annotated, (w // 2 - box_w // 2, h // 2 - box_h // 2), (w // 2 + box_w // 2, h // 2 + box_h // 2), (15, 15, 20), -1)
-                cv2.rectangle(annotated, (w // 2 - box_w // 2, h // 2 - box_h // 2), (w // 2 + box_w // 2, h // 2 + box_h // 2), (0, 240, 255), 2)
-                cv2.putText(annotated, f"LOOK AT CENTER & PRESS [SPACE] ({secs_left}s)", (w // 2 - 205, h // 2 + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 240, 255), 2, cv2.LINE_AA)
-                cv2.drawMarker(annotated, (w // 2, h // 2), (0, 255, 120), cv2.MARKER_CROSS, 30, 2, cv2.LINE_AA)
-
-            # Click Event Visual Feedback Overlay
-            if click_flash_counter > 0:
-                click_flash_counter -= 1
-                badge_bg = (0, 180, 50) if "LEFT" in last_click_name else ((0, 100, 230) if "RIGHT" in last_click_name else (230, 140, 0))
-                cv2.rectangle(annotated, (w // 2 - 150, 62), (w // 2 + 150, 102), badge_bg, -1)
-                cv2.rectangle(annotated, (w // 2 - 150, 62), (w // 2 + 150, 102), (255, 255, 255), 2)
-                cv2.putText(
-                    annotated,
-                    f">> {last_click_name} <<",
-                    (w // 2 - 130, 90),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.68,
-                    (255, 255, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
+                box_w, box_h = 400, 46
+                cv2.rectangle(annotated, (w // 2 - box_w // 2, h // 2 - box_h // 2), (w // 2 + box_w // 2, h // 2 + box_h // 2), (13, 17, 23), -1)
+                cv2.rectangle(annotated, (w // 2 - box_w // 2, h // 2 - box_h // 2), (w // 2 + box_w // 2, h // 2 + box_h // 2), (246, 130, 59), 1)
+                cv2.putText(annotated, f"Look at center to calibrate ({secs_left}s)", (w // 2 - 155, h // 2 + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (240, 244, 248), 1, cv2.LINE_AA)
 
             cv2.imshow(window_name, annotated)
             key = cv2.waitKey(1) & 0xFF
@@ -716,6 +821,8 @@ def run_os_cursor_control_live() -> None:
                     pitch = raw_gaze.head_angles.pitch if raw_gaze.head_angles else 0.0
                     if raw_gaze.head_angles:
                         calibrator.set_baseline(raw_gaze.head_angles, eye_feats, w, h)
+                    if all_lms:
+                        gesture_scroller.calibrate_baseline(all_lms, w, h)
                     gaze_estimator.set_neutral_posture(yaw, pitch, avg_ix, avg_iy)
                     mouse_controller._curr_x = float(screen_w // 2)
                     mouse_controller._curr_y = float(screen_h // 2)
@@ -737,17 +844,27 @@ def run_os_cursor_control_live() -> None:
                 mode_lbl = "PURE IRIS (100% Eye Control)" if new_app == "pure_iris" else "COMPOUND (Iris + Head Assistance)"
                 print(f"\n[AdaptiveEye Mode Toggle] Gaze tracking mode: {mode_lbl}\n")
             elif key in (ord("s"), ord("S")):
-                curr_active = eye_scroller.config.enable_head_tilt_scrolling or eye_scroller.config.enable_edge_scrolling
-                new_state = not curr_active
-                eye_scroller.config.enable_head_tilt_scrolling = new_state
+                new_state = not gesture_scroller.config.enable_gesture_scrolling
+                gesture_scroller.config.enable_gesture_scrolling = new_state
+                gesture_scroller.reset(reset_baseline=False)
+                eye_scroller.config.enable_head_tilt_scrolling = False
                 eye_scroller.config.enable_edge_scrolling = False
                 eye_scroller.reset()
-                state_str = "ENABLED (Tilt Head Up/Down)" if new_state else "DISABLED"
-                print(f"[AdaptiveEye] Scrolling {state_str}")
+                state_str = "ENABLED (Eyebrows UP = Scroll Up | Eyebrows DOWN = Scroll Down)" if new_state else "DISABLED"
+                print(f"[AdaptiveEye] Facial Gesture Scrolling {state_str}")
             elif key in (ord("d"), ord("D")):
                 dwell_clicker.config.enable_dwell_clicking = not dwell_clicker.config.enable_dwell_clicking
                 state_str = "ENABLED" if dwell_clicker.config.enable_dwell_clicking else "DISABLED"
                 print(f"[AdaptiveEye] Fixation dwell clicking {state_str}")
+            elif key in (ord("l"), ord("L")):
+                lighting_enhancer.config.enable_enhancement = not lighting_enhancer.config.enable_enhancement
+                lighting_enhancer.reset()
+                state_str = "ENABLED" if lighting_enhancer.config.enable_enhancement else "DISABLED"
+                print(f"[AdaptiveEye] Adaptive lighting enhancement {state_str}")
+            elif key in (ord("v"), ord("V")):
+                show_debug_overlay = not show_debug_overlay
+                state_str = "VISIBLE (Developer View)" if show_debug_overlay else "HIDDEN (Clean Frontend View)"
+                print(f"[AdaptiveEye] Debug face markings: {state_str}")
 
     except Exception as exc:
         logger.error("Error in live cursor control session: %s", exc, exc_info=True)
@@ -755,6 +872,18 @@ def run_os_cursor_control_live() -> None:
         import traceback
         traceback.print_exc()
     finally:
+        scroll_widget.stop()
+        try:
+            from app.core.voice_announcer import VoiceAnnouncer
+            if VoiceAnnouncer._instance is not None:
+                VoiceAnnouncer._instance.shutdown()
+        except Exception:
+            pass
+        if profiler.total_frames >= 10 and profiler.config.auto_export_on_exit:
+            rep = profiler.build_report()
+            profiler.print_summary(rep)
+            out_dir = Path(profiler.config.output_dir)
+            profiler.export_json(out_dir / "live_session_benchmark.json", rep)
         cam.stop()
         eye_tracker.close()
         face_detector.close()

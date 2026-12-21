@@ -1,0 +1,15 @@
+recovery:
+  enable_recovery: true
+  max_consecutive_frame_drops: 5
+  max_reconnect_attempts: 5
+  reconnect_base_delay_s: 0.5
+  reconnect_max_delay_s: 4.0
+  occlusion_hold_frames: 6
+  recovery_warmup_frames: 5
+  auto_reset_stabilizer_on_recovery: true
+  max_gaze_jump_px: 650.0
+  max_anomaly_streak: 3
+  landmark_min_bound: -0.25
+  landmark_max_bound: 1.25
+  max_event_history: 50
+  log_recovery_events: true

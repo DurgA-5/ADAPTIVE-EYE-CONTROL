@@ -18,6 +18,17 @@ from app.calibration.collector import run_screen_calibration, run_screen_calibra
 from app.adaptive_calibration.drift_compensator import run_adaptive_gaze_live
 from app.stabilization.stabilizer import run_stabilized_cursor_live
 from app.cursor_control.controller import run_os_cursor_control_live
+from app.lighting.enhancer import run_lighting_preview_live
+from app.telemetry.profiler import run_benchmark_suite
+from app.gui.control_center import run_gui_control_center
+from app.gui.developer_dashboard import run_developer_dashboard
+from app.launcher import (
+    AppConfig,
+    PinManager,
+    run_setup_wizard,
+    run_smart_app_launcher,
+    run_verification_gate,
+)
 
 logger = get_logger("Main")
 
@@ -42,6 +53,11 @@ def main() -> None:
     enroll_parser = subparsers.add_parser("enroll", help="Enroll authorized user identity")
     enroll_parser.add_argument("--name", type=str, default="Primary User", help="Name of user to enroll")
     enroll_parser.add_argument("--id", type=str, default=None, help="Subject identity identifier")
+    enroll_parser.add_argument(
+        "--consent-given",
+        action="store_true",
+        help="Skip interactive terminal consent prompt (used when GUI consent popup already confirmed)",
+    )
 
     # Face verification command
     subparsers.add_parser("verify", help="Run live biometric verification against enrolled user")
@@ -68,6 +84,25 @@ def main() -> None:
     # OS cursor control command
     subparsers.add_parser("control-mouse", help="Run real-time Windows OS mouse cursor control with safety interlocks")
 
+    # Adaptive lighting preview command (Module 14)
+    subparsers.add_parser("lighting", help="Run live split-screen adaptive lighting & contrast preview")
+
+    # Performance benchmark command (Module 16)
+    bench_parser = subparsers.add_parser("benchmark", help="Run pipeline performance benchmark and export reports/charts")
+    bench_parser.add_argument("--frames", type=int, default=60, help="Number of benchmark frames to execute")
+    bench_parser.add_argument("--output-dir", type=str, default="experiments", help="Directory for exported reports")
+    bench_parser.add_argument("--no-chart", action="store_true", help="Skip matplotlib PNG chart generation")
+
+    # Desktop GUI Control Center command (Module 17)
+    subparsers.add_parser("gui", help="Launch the modern Desktop GUI Control Center")
+
+    # Application Shell commands (Windows Desktop App flow)
+    subparsers.add_parser("app", help="Smart app launcher: Setup Wizard -> Verification Gate -> Working Stage")
+    subparsers.add_parser("setup", help="Open helper-assisted first-time setup wizard")
+    subparsers.add_parser("gate", help="Launch strict startup biometric verification gate")
+    subparsers.add_parser("dev-ui", help="Launch Developer Analytics & Results Dashboard")
+    subparsers.add_parser("reset-pin", help="Emergency CLI reset to clear forgotten Helper/Developer PIN")
+
     # Delete identity command
     subparsers.add_parser("delete-identity", help="Delete enrolled biometric templates from local storage")
 
@@ -87,7 +122,13 @@ def main() -> None:
         logger.info("Launching AdaptiveEye real-time face detection...")
         run_face_detection_live()
     elif args.command == "enroll":
-        run_interactive_enrollment(user_name=args.name, subject_id=args.id)
+        ok = run_interactive_enrollment(
+            user_name=args.name,
+            subject_id=args.id,
+            skip_consent=bool(getattr(args, "consent_given", False)),
+        )
+        if not ok:
+            sys.exit(1)
     elif args.command == "verify":
         run_live_verification()
     elif args.command == "track":
@@ -114,6 +155,36 @@ def main() -> None:
     elif args.command == "control-mouse":
         logger.info("Starting AdaptiveEye live real-time OS cursor control...")
         run_os_cursor_control_live()
+    elif args.command == "lighting":
+        logger.info("Starting AdaptiveEye Module 14 adaptive lighting preview...")
+        run_lighting_preview_live()
+    elif args.command == "benchmark":
+        logger.info("Starting AdaptiveEye Module 16 performance benchmark...")
+        run_benchmark_suite(
+            num_frames=args.frames,
+            output_dir=Path(args.output_dir),
+            generate_chart=not args.no_chart,
+        )
+    elif args.command == "gui":
+        logger.info("Launching AdaptiveEye Module 17 Desktop GUI Control Center...")
+        run_gui_control_center()
+    elif args.command == "app":
+        logger.info("Launching AdaptiveEye Desktop App...")
+        run_smart_app_launcher()
+    elif args.command == "setup":
+        logger.info("Launching AdaptiveEye Helper First-Time Setup Wizard...")
+        run_setup_wizard()
+    elif args.command == "gate":
+        logger.info("Launching AdaptiveEye Strict Verification Gate...")
+        run_verification_gate()
+    elif args.command == "dev-ui":
+        logger.info("Launching AdaptiveEye Developer Analytics Dashboard...")
+        run_developer_dashboard()
+    elif args.command == "reset-pin":
+        cfg = AppConfig.from_yaml()
+        PinManager.clear_pin(cfg)
+        cfg.to_yaml()
+        print("Helper/Developer PIN protection has been cleared and disabled.")
     elif args.command == "delete-identity":
         mgr = FaceEnrollmentManager()
         if mgr.delete_enrolled_identity():
@@ -139,8 +210,8 @@ def main() -> None:
         evaluator.save_report(report, eval_path)
         print(f"Report saved to {eval_path}")
     else:
-        logger.info("No command specified. Launching default camera preview...")
-        run_camera_preview()
+        logger.info("No command specified. Launching AdaptiveEye Desktop App...")
+        run_smart_app_launcher()
 
 
 if __name__ == "__main__":

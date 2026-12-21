@@ -11,6 +11,16 @@ from app.scrolling.scroller import (
     ScrollState,
     draw_scrolling_overlay,
 )
+from app.scrolling.gesture_scroller import (
+    FacialGestureScroller,
+    GestureScrollConfig,
+    GestureScrollMetrics,
+)
+from app.scrolling.widget import (
+    FloatingScrollLogic,
+    FloatingScrollWidget,
+    dispatch_wheel_to_foreground,
+)
 
 __all__ = [
     "ScrollingConfig",
@@ -21,5 +31,11 @@ __all__ = [
     "ScrollDispatcher",
     "EyeScroller",
     "DwellClicker",
+    "FacialGestureScroller",
+    "GestureScrollConfig",
+    "GestureScrollMetrics",
+    "FloatingScrollLogic",
+    "FloatingScrollWidget",
+    "dispatch_wheel_to_foreground",
     "draw_scrolling_overlay",
 ]
