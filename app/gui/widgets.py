@@ -5,9 +5,10 @@ Settings Control Center, and Developer Analytics Dashboard.
 """
 
 import tkinter as tk
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from app.launcher.app_config import AppConfig, PinManager
+if TYPE_CHECKING:
+    from app.launcher.app_config import AppConfig
 
 # Cohesive Minimal Dark Palette (GitHub-Dark inspired, single primary accent)
 BG_ROOT = "#0d1117"
@@ -205,10 +206,11 @@ class ModernSlider(tk.Frame):
         self.canvas.create_oval(kx - 7, cy - 7, kx + 7, cy + 7, fill="#ffffff", outline=ACCENT, width=2)
 
 
-def ask_pin_dialog(parent: tk.Misc, app_cfg: AppConfig, title: str = "Helper PIN Required") -> bool:
+def ask_pin_dialog(parent: tk.Misc, app_cfg: "AppConfig", title: str = "Helper PIN Required") -> bool:
     """Prompt for the Helper/Developer PIN if protection is enabled. Returns True when authorized."""
     if not app_cfg.pin_protection_enabled:
         return True
+    from app.launcher.app_config import PinManager
 
     result = {"ok": False}
     dlg = tk.Toplevel(parent)
@@ -253,8 +255,9 @@ def ask_pin_dialog(parent: tk.Misc, app_cfg: AppConfig, title: str = "Helper PIN
     return result["ok"]
 
 
-def prompt_set_pin_dialog(parent: tk.Misc, app_cfg: AppConfig) -> bool:
+def prompt_set_pin_dialog(parent: tk.Misc, app_cfg: "AppConfig") -> bool:
     """Modal dialog to create or update the 4–6 digit Helper/Developer PIN."""
+    from app.launcher.app_config import PinManager
     result = {"ok": False}
     dlg = tk.Toplevel(parent)
     dlg.title("Set Helper PIN")

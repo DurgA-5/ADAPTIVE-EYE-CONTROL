@@ -144,7 +144,7 @@ class VerificationGateWindow:
         self.lighting = None
 
         self.root.title("AdaptiveEye — Verification Required")
-        self.root.geometry("620x560")
+        self.root.geometry("620x615")
         self.root.resizable(False, False)
         self.root.configure(bg=BG_ROOT)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)

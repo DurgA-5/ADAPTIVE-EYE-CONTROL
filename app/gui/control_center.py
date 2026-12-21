@@ -85,6 +85,13 @@ class AdaptiveEyeControlCenter:
             foreground=[("selected", FG_TEXT)],
         )
         style.configure("App.TCombobox", fieldbackground=BG_INPUT, background=BG_ELEVATED, foreground=FG_TEXT)
+        style.map(
+            "App.TCombobox",
+            fieldbackground=[("readonly", BG_INPUT)],
+            foreground=[("readonly", FG_TEXT)],
+            selectbackground=[("readonly", BG_INPUT)],
+            selectforeground=[("readonly", FG_TEXT)],
+        )
 
     def _init_vars(self) -> None:
         s = self.settings
