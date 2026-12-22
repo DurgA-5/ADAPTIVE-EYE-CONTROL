@@ -302,14 +302,20 @@ class AdaptiveLightingEnhancer:
 
         is_gray = bgr_frame.ndim == 2
         if is_gray:
-            l_channel = bgr_frame.copy()
-            a_channel = None
-            b_channel = None
+            l_sample = bgr_frame
         else:
-            lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
-            l_channel, a_channel, b_channel = cv2.split(lab)
+            # Fast downsampled pre-analysis (~0.5 ms vs 16 ms full-res LAB+CLAHE)
+            fh, fw = bgr_frame.shape[:2]
+            max_w = max(64, int(self.config.analysis_max_width))
+            if fw > max_w:
+                small_bgr = cv2.resize(
+                    bgr_frame, (max_w, max(1, int(fh * (max_w / float(fw))))), interpolation=cv2.INTER_AREA
+                )
+            else:
+                small_bgr = bgr_frame
+            l_sample = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB)[:, :, 0]
 
-        analysis = self._analyze_l_channel(l_channel)
+        analysis = self._analyze_l_channel(l_sample)
 
         if not self.config.enable_enhancement:
             latency = (time.perf_counter() - start_time) * 1000.0
@@ -323,6 +329,44 @@ class AdaptiveLightingEnhancer:
                 latency_ms=round(latency, 2),
                 status_message=f"Bypassed ({analysis.condition.value})",
             )
+
+        # Fast-path: when room lighting is already OPTIMAL with no glare and near-neutral gamma,
+        # skip expensive full-resolution LAB conversion + CLAHE (saves ~12-15 ms per frame!).
+        target_gamma = analysis.recommended_gamma
+        if self.config.enable_gamma_correction:
+            if self.config.enable_temporal_smoothing and self._smoothed_gamma is not None:
+                alpha = float(np.clip(self.config.gamma_smoothing_alpha, 0.05, 1.0))
+                applied_gamma_est = (1.0 - alpha) * self._smoothed_gamma + alpha * target_gamma
+            else:
+                applied_gamma_est = target_gamma
+        else:
+            applied_gamma_est = 1.0
+
+        if (
+            analysis.condition == LightingCondition.OPTIMAL
+            and not analysis.has_glare
+            and abs(applied_gamma_est - 1.0) < 0.04
+        ):
+            self._smoothed_gamma = applied_gamma_est
+            latency = (time.perf_counter() - start_time) * 1000.0
+            return LightingResult(
+                frame=bgr_frame,
+                analysis=analysis,
+                applied_gamma=round(applied_gamma_est, 3),
+                applied_clahe_clip=0.0,
+                enhanced=False,
+                glare_suppressed=False,
+                latency_ms=round(latency, 2),
+                status_message="OPTIMAL (Fast Pass)",
+            )
+
+        if is_gray:
+            l_channel = bgr_frame.copy()
+            a_channel = None
+            b_channel = None
+        else:
+            lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
+            l_channel, a_channel, b_channel = cv2.split(lab)
 
         enhanced_flag = False
         glare_suppressed = False

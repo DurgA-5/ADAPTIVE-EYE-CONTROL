@@ -34,6 +34,18 @@ logger = get_logger("Main")
 
 
 def main() -> None:
+    # Ensure high-DPI awareness BEFORE any Tkinter/OpenCV window opens so
+    # cursor coordinates always span 100% of the physical screen (all edges & taskbar).
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(
         description="AdaptiveEye: Intelligent Webcam-Based Eye-Controlled Computer System"
     )

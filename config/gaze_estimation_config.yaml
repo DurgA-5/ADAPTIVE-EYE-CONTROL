@@ -1,9 +1,9 @@
 gaze_estimation:
   estimation_approach: compound
-  iris_weight: 0.85
-  head_pose_weight: 0.15
-  sensitivity_x: 1.45
-  sensitivity_y: 1.3
+  iris_weight: 0.92
+  head_pose_weight: 0.08
+  sensitivity_x: 1.15
+  sensitivity_y: 1.25
   center_bias_x: 0.48
   center_bias_y: 0.44
   invert_x: false

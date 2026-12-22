@@ -201,6 +201,24 @@ class EyeTracker:
             lm = landmarks[idx]
             return Point2D(x=float(lm.x), y=float(lm.y))
 
+        # Roll-invariant eye-axis projection: projects (iris - eye_mid) onto the rigid
+        # canthus vector (left_pt -> right_pt) so slight head tilt never leaks X <-> Y.
+        def project_iris(ix: float, iy: float, p_img_left: Point2D, p_img_right: Point2D) -> Tuple[float, float]:
+            vx = (p_img_right.x - p_img_left.x) * w
+            vy = (p_img_right.y - p_img_left.y) * h
+            span = float(np.hypot(vx, vy))
+            if span < 10.0:
+                return 0.50, 0.50
+            ux, uy = vx / span, vy / span   # Local +X (right along eye axis)
+            nx, ny = -uy, ux                 # Local +Y (down perpendicular to eye axis)
+            mx = (p_img_left.x + p_img_right.x) * 0.5
+            my = (p_img_left.y + p_img_right.y) * 0.5
+            dx_px = (ix - mx) * w
+            dy_px = (iy - my) * h
+            rel_x = 0.50 + (dx_px * ux + dy_px * uy) / span
+            rel_y = 0.50 + (dx_px * nx + dy_px * ny) / span
+            return float(np.clip(rel_x, 0.0, 1.0)), float(np.clip(rel_y, 0.0, 1.0))
+
         # --- Right Eye Processing ---
         r_outer = get_pt(RIGHT_EYE_OUTER)
         r_inner = get_pt(RIGHT_EYE_INNER)
@@ -231,19 +249,9 @@ class EyeTracker:
                 iris_x = r_iris_center.x
                 iris_y = r_iris_center.y
 
-            # Rigid Skeletal Canthus Normalization:
-            # Uses rigid eye corners (inner and outer canthi) as fixed skeletal reference points.
-            corner_w_px = float(np.hypot((r_outer.x - r_inner.x) * w, (r_outer.y - r_inner.y) * h))
-            corner_w_px = max(10.0, corner_w_px)
-
-            mid_x = (r_outer.x + r_inner.x) / 2.0
-            mid_y = (r_outer.y + r_inner.y) / 2.0
-
-            delta_x = ((iris_x - mid_x) * w) / corner_w_px
-            delta_y = ((iris_y - mid_y) * h) / corner_w_px
-
-            r_rel_x = float(np.clip(0.50 + delta_x, 0.0, 1.0))
-            r_rel_y = float(np.clip(0.50 + delta_y, 0.0, 1.0))
+            # Roll-Invariant Rigid Skeletal Canthus Normalization:
+            # Subject right eye has outer corner on image-left, inner corner on image-right in mirrored view.
+            r_rel_x, r_rel_y = project_iris(iris_x, iris_y, r_outer, r_inner)
 
         right_eye_feat = SingleEyeFeatures(
             inner_corner=r_inner,
@@ -291,17 +299,9 @@ class EyeTracker:
                 iris_x = l_iris_center.x
                 iris_y = l_iris_center.y
 
-            corner_w_px = float(np.hypot((l_outer.x - l_inner.x) * w, (l_outer.y - l_inner.y) * h))
-            corner_w_px = max(10.0, corner_w_px)
-
-            mid_x = (l_outer.x + l_inner.x) / 2.0
-            mid_y = (l_outer.y + l_inner.y) / 2.0
-
-            delta_x = ((iris_x - mid_x) * w) / corner_w_px
-            delta_y = ((iris_y - mid_y) * h) / corner_w_px
-
-            l_rel_x = float(np.clip(0.50 + delta_x, 0.0, 1.0))
-            l_rel_y = float(np.clip(0.50 + delta_y, 0.0, 1.0))
+            # Roll-Invariant Rigid Skeletal Canthus Normalization:
+            # Subject left eye has inner corner on image-left, outer corner on image-right in mirrored view.
+            l_rel_x, l_rel_y = project_iris(iris_x, iris_y, l_inner, l_outer)
 
         left_eye_feat = SingleEyeFeatures(
             inner_corner=l_inner,

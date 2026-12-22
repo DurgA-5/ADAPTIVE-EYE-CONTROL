@@ -9,8 +9,9 @@ import ctypes
 from dataclasses import dataclass
 from pathlib import Path
 import sys
+import threading
 import time
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 import yaml
@@ -212,8 +213,9 @@ class OSCursorController:
         phys_x, phys_y = self.get_physical_cursor_pos()
 
         # 1. Emergency Corner Failsafe Check:
-        # If the user physically grabs the mouse and slams it into the top-left corner (0,0), disengage eye control
-        if self.config.emergency_corner_failsafe and phys_x <= 5 and phys_y <= 5:
+        # Only trigger if held tightly at literal top-left pixel (<=2, <=2) so normal
+        # top-left browsing / tab switching never accidentally pauses eye mouse control.
+        if self.config.emergency_corner_failsafe and phys_x <= 2 and phys_y <= 2:
             self._corner_dwell_frames += 1
             if self._corner_dwell_frames >= self.config.corner_failsafe_frames:
                 self.is_engaged = False
@@ -350,7 +352,7 @@ def run_os_cursor_control_live() -> None:
     calibrator = AdaptiveCalibrator(AdaptiveConfig.from_yaml(Path("config/adaptive_calibration_config.yaml")))
     stabilizer = AdaptiveCursorStabilizer(StabilizerConfig.from_yaml(Path("config/stabilization_config.yaml")))
     mouse_controller = OSCursorController(CursorControlConfig.from_yaml(Path("config/cursor_control_config.yaml")))
-    mouse_controller.config.corner_failsafe_frames = 15  # Require ~0.5s dwell in corner during live session
+    mouse_controller.config.corner_failsafe_frames = 35  # Require deliberate ~1.5-2s hold in literal corner (0,0)
     blink_detector = BlinkClickDetector(BlinkDetectorConfig.from_yaml(Path("config/blink_detection_config.yaml")))
     scroll_config = ScrollingConfig.from_yaml(Path("config/scrolling_config.yaml"))
     gesture_scroller = FacialGestureScroller(GestureScrollConfig.from_yaml(Path("config/scrolling_config.yaml")))
@@ -409,6 +411,115 @@ def run_os_cursor_control_live() -> None:
     initial_calib_samples: List[Tuple[float, float, float, float]] = []
     is_center_calibrated = False
 
+    # Asynchronous Background ArcFace Biometric Verification Thread:
+    # Keeps strict multi-person security active while eliminating ~340 ms stutter freezes
+    # from the main cursor loop so eye tracking stays silky-smooth at ~25-30 FPS.
+    auth_lock = threading.Lock()
+    auth_stop = threading.Event()
+    auth_slot = {"frame": None, "w": 1280, "h": 720}
+    auth_shared = {
+        "is_authorized": is_authorized,
+        "auth_label": auth_label,
+        "auth_centroid": auth_centroid,
+        "auth_box": auth_box,
+        "bystander_boxes": bystander_boxes,
+    }
+    last_auth_submit = 0.0
+
+    def _auth_worker() -> None:
+        local_unauth = 0
+        while not auth_stop.is_set():
+            with auth_lock:
+                work_frame = auth_slot["frame"]
+                fw, fh = auth_slot["w"], auth_slot["h"]
+                auth_slot["frame"] = None
+            if work_frame is None:
+                auth_stop.wait(0.025)
+                continue
+
+            try:
+                det_res = face_detector.detect(work_frame)
+                current_bystanders: List[Tuple[int, int, int, int]] = []
+                new_auth = auth_shared["is_authorized"]
+                new_label = auth_shared["auth_label"]
+                new_centroid = auth_shared["auth_centroid"]
+                new_box = auth_shared["auth_box"]
+
+                if det_res.count > 0:
+                    best_face = None
+                    best_sim = -1.0
+                    if face_verifier.is_enrolled and face_verifier._template is not None:
+                        for face in det_res.faces:
+                            try:
+                                aligned = face_verifier.extractor.align_face(work_frame, face.bbox, face.landmarks)
+                                emb = face_verifier.extractor.extract_embedding(aligned)
+                                sim = float(face_verifier.extractor.compute_similarity(emb, face_verifier._template))
+                                if sim > best_sim:
+                                    best_sim = sim
+                                    best_face = face
+                            except Exception:
+                                pass
+
+                    target_candidate = (
+                        best_face
+                        if (best_face is not None and best_sim >= face_verifier.low_threshold)
+                        else det_res.primary_face
+                    )
+
+                    if target_candidate is not None:
+                        ver_res = face_verifier.verify(work_frame, target_candidate)
+                        if ver_res.is_authorized:
+                            local_unauth = 0
+                            new_auth = True
+                            new_label = ver_res.user_name or "Authorized User"
+                            new_centroid = (
+                                target_candidate.bbox.xmin + target_candidate.bbox.width / 2.0,
+                                target_candidate.bbox.ymin + target_candidate.bbox.height / 2.0,
+                            )
+                            new_box = (
+                                int(target_candidate.bbox.xmin * fw),
+                                int(target_candidate.bbox.ymin * fh),
+                                int(target_candidate.bbox.width * fw),
+                                int(target_candidate.bbox.height * fh),
+                            )
+                            for face in det_res.faces:
+                                if face is not target_candidate:
+                                    current_bystanders.append((
+                                        int(face.bbox.xmin * fw),
+                                        int(face.bbox.ymin * fh),
+                                        int(face.bbox.width * fw),
+                                        int(face.bbox.height * fh),
+                                    ))
+                        else:
+                            local_unauth += 1
+                            if local_unauth >= 3:
+                                new_auth = False
+                                new_label = "Unverified Identity"
+                    else:
+                        local_unauth += 1
+                        if local_unauth >= 3:
+                            new_auth = False
+                            new_label = "Unverified Identity"
+                else:
+                    local_unauth += 1
+                    if local_unauth >= 5:
+                        new_auth = False
+                        new_label = "No Face Detected"
+                        current_bystanders = []
+                        new_box = None
+
+                with auth_lock:
+                    auth_shared["is_authorized"] = new_auth
+                    auth_shared["auth_label"] = new_label
+                    auth_shared["auth_centroid"] = new_centroid
+                    auth_shared["auth_box"] = new_box
+                    auth_shared["bystander_boxes"] = current_bystanders
+            except Exception as exc:
+                logger.debug("Background auth worker error: %s", exc)
+
+    auth_thread = threading.Thread(target=_auth_worker, daemon=True)
+    auth_thread.start()
+
     try:
         cam.start()
         while True:
@@ -430,76 +541,23 @@ def run_os_cursor_control_live() -> None:
                 light_res = lighting_enhancer.enhance(frame)
             proc_frame = light_res.frame
 
-            # 1. Multi-Face Detection & ArcFace Biometrics (Every 12 frames after initial verification for smooth FPS)
-            # Multiple faces are permitted in the frame; system locks strictly onto the authorized user!
-            if (not is_authorized and frame_count % 4 == 0) or (is_authorized and frame_count % 12 == 0):
-                det_res = face_detector.detect(proc_frame)
-                current_bystanders: List[Tuple[int, int, int, int]] = []
+            # 1. Submit frame asynchronously to Background ArcFace Thread (zero main-thread freeze!)
+            now_t = time.perf_counter()
+            submit_interval = 0.45 if is_authorized else 0.15
+            if now_t - last_auth_submit >= submit_interval:
+                last_auth_submit = now_t
+                with auth_lock:
+                    if auth_slot["frame"] is None:
+                        auth_slot["frame"] = proc_frame.copy()
+                        auth_slot["w"] = w
+                        auth_slot["h"] = h
 
-                if det_res.count > 0:
-                    best_face = None
-                    best_sim = -1.0
-
-                    # Find the face with the highest biometric match to the enrolled authorized template
-                    if face_verifier.is_enrolled and face_verifier._template is not None:
-                        for face in det_res.faces:
-                            try:
-                                aligned = face_verifier.extractor.align_face(proc_frame, face.bbox, face.landmarks)
-                                emb = face_verifier.extractor.extract_embedding(aligned)
-                                sim = float(face_verifier.extractor.compute_similarity(emb, face_verifier._template))
-                                if sim > best_sim:
-                                    best_sim = sim
-                                    best_face = face
-                            except Exception:
-                                pass
-
-                    # If candidate matches enrolled user, verify with state hysteresis
-                    target_candidate = best_face if (best_face is not None and best_sim >= face_verifier.low_threshold) else det_res.primary_face
-
-                    if target_candidate is not None:
-                        ver_res = face_verifier.verify(proc_frame, target_candidate)
-                        if ver_res.is_authorized:
-                            unauth_counter = 0
-                            is_authorized = True
-                            auth_label = ver_res.user_name or "Authorized User"
-                            cx = target_candidate.bbox.xmin + target_candidate.bbox.width / 2.0
-                            cy = target_candidate.bbox.ymin + target_candidate.bbox.height / 2.0
-                            auth_centroid = (cx, cy)
-                            auth_box = (
-                                int(target_candidate.bbox.xmin * w),
-                                int(target_candidate.bbox.ymin * h),
-                                int(target_candidate.bbox.width * w),
-                                int(target_candidate.bbox.height * h),
-                            )
-
-                            # Record bystander faces for display
-                            for face in det_res.faces:
-                                if face is not target_candidate:
-                                    current_bystanders.append((
-                                        int(face.bbox.xmin * w),
-                                        int(face.bbox.ymin * h),
-                                        int(face.bbox.width * w),
-                                        int(face.bbox.height * h),
-                                    ))
-                        else:
-                            unauth_counter += 1
-                            if unauth_counter >= 4:
-                                is_authorized = False
-                                auth_label = "Unverified Identity"
-                    else:
-                        unauth_counter += 1
-                        if unauth_counter >= 4:
-                            is_authorized = False
-                            auth_label = "Unverified Identity"
-
-                    bystander_boxes = current_bystanders
-                else:
-                    unauth_counter += 1
-                    if unauth_counter >= 8:
-                        is_authorized = False
-                        auth_label = "No Face Detected"
-                        bystander_boxes = []
-                        auth_box = None
+            with auth_lock:
+                is_authorized = auth_shared["is_authorized"]
+                auth_label = auth_shared["auth_label"]
+                auth_centroid = auth_shared["auth_centroid"]
+                auth_box = auth_shared["auth_box"]
+                bystander_boxes = list(auth_shared["bystander_boxes"])
 
             # 2. Eye & Iris Feature Tracking (Single FaceMesh pass reused for head pose & gestures — 2x faster!)
             with profiler.stage("eye_track"):
@@ -872,6 +930,9 @@ def run_os_cursor_control_live() -> None:
         import traceback
         traceback.print_exc()
     finally:
+        auth_stop.set()
+        if auth_thread.is_alive():
+            auth_thread.join(timeout=1.5)
         scroll_widget.stop()
         try:
             from app.core.voice_announcer import VoiceAnnouncer

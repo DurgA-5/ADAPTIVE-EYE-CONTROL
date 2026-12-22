@@ -110,24 +110,23 @@ class AdaptiveIrisRangeTracker:
         disp_x = (self.neutral_iris_x - iris_x) if self.invert_x else (iris_x - self.neutral_iris_x)
         disp_y = iris_y - self.neutral_iris_y
 
-        # Physiologically accurate ocular limits for smooth, natural full-screen sweep:
-        half_span_x = 0.085
-        half_span_y_up = 0.055
-        half_span_y_down = 0.045
+        # Physiologically tuned ocular limits for effortless 100% full-screen reach:
+        # all 4 corners, left/right borders, top browser tabs (close X), and bottom Windows taskbar
+        half_span_x = 0.068       # Effortless left/right edge & top-right close (X) reach
+        half_span_y_up = 0.036    # Effortless reach to browser tabs & close (X) buttons
+        half_span_y_down = 0.030  # Effortless reach to Windows taskbar despite upper-lid droop
 
-        # Sub-pixel Pointer Precision with Smooth Corner Reach Extension:
-        # Dampens micro-tremors near center while providing smooth progressive edge reach
+        # Smooth, predictable ocular mapping curve (eliminates jerky kink at mid-screen):
+        # Gentle tremor dampening in center + smooth progressive reach to all 4 edges & taskbar.
         def _precision_curve(disp: float, span: float, gain: float) -> float:
             normalized = disp / span
             sign = 1.0 if normalized >= 0.0 else -1.0
             mag = abs(normalized)
 
-            # Precision Center Zone: dampens tremor for rock-solid button targeting
-            if mag < 0.40:
-                curved = mag ** 1.15
-            # Edge Acceleration Zone: smooth progressive boost for effortless corner reach
+            if mag < 0.35:
+                curved = mag ** 1.08
             else:
-                curved = (0.40 ** 1.15) + (mag - 0.40) * 1.25
+                curved = (0.35 ** 1.08) + (mag - 0.35) * 1.18
 
             return 0.50 + sign * curved * 0.50 * gain
 
@@ -165,7 +164,13 @@ class GazeEstimator:
     def __init__(self, config: Optional[GazeConfig] = None) -> None:
         self.config = config or GazeConfig()
         self.head_pose_estimator = HeadPoseEstimator()
+        # Honor YAML/GUI sensitivity multipliers (clamped safely to keep control stable)
+        # Default GazeConfig values are 2.8/3.2 (legacy scale) -> map cleanly around 1.05..1.45x
+        eff_gain_x = float(np.clip(self.config.sensitivity_x, 0.70, 1.80)) if self.config.sensitivity_x <= 2.0 else 1.05
+        eff_gain_y = float(np.clip(self.config.sensitivity_y, 0.80, 1.90)) if self.config.sensitivity_y <= 2.0 else 1.20
         self.range_tracker = AdaptiveIrisRangeTracker(
+            gain_x=eff_gain_x,
+            gain_y=eff_gain_y,
             neutral_x=self.config.center_bias_x,
             neutral_y=self.config.center_bias_y,
             invert_x=self.config.invert_x,
@@ -174,6 +179,8 @@ class GazeEstimator:
         self._neutral_yaw: Optional[float] = None
         self._smooth_iris_x: Optional[float] = None
         self._smooth_iris_y: Optional[float] = None
+        self._smooth_rel_yaw: float = 0.0
+        self._smooth_rel_pitch: float = 0.0
         logger.info(
             "GazeEstimator initialized (approach=%s, iris_w=%.2f, head_w=%.2f)",
             self.config.estimation_approach,
@@ -182,9 +189,11 @@ class GazeEstimator:
         )
 
     def reset_smoothing(self) -> None:
-        """Reset temporal iris smoothing."""
+        """Reset temporal iris and head-pose smoothing."""
         self._smooth_iris_x = None
         self._smooth_iris_y = None
+        self._smooth_rel_yaw = 0.0
+        self._smooth_rel_pitch = 0.0
 
     def set_neutral_posture(
         self,
@@ -253,12 +262,20 @@ class GazeEstimator:
         avg_iris_x = (r_eye.iris_relative_x + l_eye.iris_relative_x) / 2.0
         avg_iris_y = (r_eye.iris_relative_y + l_eye.iris_relative_y) / 2.0
 
-        # Fast, responsive temporal tracking (eliminates sluggish dragging lag)
+        # Light anti-jitter iris smoothing (single primary 1€ filter lives in AdaptiveCursorStabilizer
+        # so we eliminate stacked double-lag / rubber-band feeling!).
         if self._smooth_iris_x is None or self._smooth_iris_y is None:
             self._smooth_iris_x = avg_iris_x
             self._smooth_iris_y = avg_iris_y
         else:
-            iris_alpha = 0.82  # Snappy, low-latency ocular tracking
+            step_mag = float(np.hypot(avg_iris_x - self._smooth_iris_x, avg_iris_y - self._smooth_iris_y))
+            if step_mag <= 0.004:
+                iris_alpha = 0.38
+            elif step_mag >= 0.018:
+                iris_alpha = 0.92
+            else:
+                t = (step_mag - 0.004) / (0.018 - 0.004)
+                iris_alpha = 0.38 + t * (0.92 - 0.38)
             self._smooth_iris_x = (1.0 - iris_alpha) * self._smooth_iris_x + iris_alpha * avg_iris_x
             self._smooth_iris_y = (1.0 - iris_alpha) * self._smooth_iris_y + iris_alpha * avg_iris_y
 
@@ -282,14 +299,18 @@ class GazeEstimator:
                     self._neutral_pitch = head_angles.pitch
                     self._neutral_yaw = head_angles.yaw
                 
-                rel_yaw = head_angles.yaw - self._neutral_yaw
-                rel_pitch = head_angles.pitch - self._neutral_pitch
+                raw_rel_yaw = head_angles.yaw - self._neutral_yaw
+                raw_rel_pitch = head_angles.pitch - self._neutral_pitch
+                # Smooth noisy solvePnP Euler angles to prevent random micro-drift
+                head_alpha = 0.25
+                self._smooth_rel_yaw = (1.0 - head_alpha) * self._smooth_rel_yaw + head_alpha * raw_rel_yaw
+                self._smooth_rel_pitch = (1.0 - head_alpha) * self._smooth_rel_pitch + head_alpha * raw_rel_pitch
                 # Normalized head motion (+/- 15 degrees nominal span)
                 # In mirrored webcam space, solvePnP yaw is negative when nose moves right (+X).
                 # Negating yaw aligns head pose with iris displacement when invert_x=False.
                 yaw_dir = 1.0 if self.config.invert_x else -1.0
-                head_delta_x = yaw_dir * (rel_yaw / 15.0)
-                head_delta_y = (rel_pitch / 15.0)
+                head_delta_x = yaw_dir * (self._smooth_rel_yaw / 15.0)
+                head_delta_y = (self._smooth_rel_pitch / 15.0)
 
         # In pure_iris mode, iris displacement provides 100% full-screen targeting.
         # In compound mode, iris provides primary targeting with subtle head pose assistance.

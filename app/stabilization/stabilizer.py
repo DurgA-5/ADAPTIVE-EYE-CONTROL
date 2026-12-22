@@ -172,17 +172,17 @@ class AdaptiveCursorStabilizer:
         clamped_y = int(np.clip(round(smooth_y), 0, monitor_h - 1))
 
         # Fixation Dwell Anchor Engine:
-        # When user looks steadily at one location, FREEZE the cursor completely stationary!
-        # Instant Saccadic Breakout: check distance between incoming raw gaze and fixation anchor
+        # Freezes jitter when fixating, while allowing fine micro-nudges onto small
+        # buttons (tab close X, taskbar icons) and instant zero-stickiness saccadic breakout.
         raw_saccade_dist = float(np.hypot(raw_x - self._fixation_anchor_x, raw_y - self._fixation_anchor_y))
-        if raw_saccade_dist >= 22.0 or velocity >= 320.0:
-            # Saccadic jump detected! Instantly break out of fixation dwell lock with zero stickiness
+        if raw_saccade_dist >= 14.0 or velocity >= 280.0:
+            # Intentional move or saccadic jump -> release anchor immediately
             self._fixation_counter = 0
             self._fixation_anchor_x = clamped_x
             self._fixation_anchor_y = clamped_y
         else:
             fixation_dist = float(np.hypot(clamped_x - self._fixation_anchor_x, clamped_y - self._fixation_anchor_y))
-            if fixation_dist < 18.0 or is_deadzone:
+            if fixation_dist < 10.0 or is_deadzone:
                 self._fixation_counter += 1
                 if self._fixation_counter >= 3:
                     clamped_x = self._fixation_anchor_x

@@ -1,8 +1,8 @@
 cursor_control:
   enable_mouse_dispatch: true
   mouse_backend: win32
-  speed_multiplier: 0.55
-  smoothing_factor: 0.5
+  speed_multiplier: 1.15
+  smoothing_factor: 0.72
   acceleration_curve: sigmoid
   toggle_hotkey_vkey: 119
   emergency_corner_failsafe: true
